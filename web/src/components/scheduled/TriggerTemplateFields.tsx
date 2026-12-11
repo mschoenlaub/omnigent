@@ -147,11 +147,12 @@ export function TriggerTemplateFields({
   const Icon = template.icon;
   const { authorAction, target } = triggerEvent(source, fields.event);
   const targetInvalid = !triggerTargetValid(fields, source);
-  // Reviewers added after the pull request opens never match the opened event.
+  // Reviewers added after the pull request or merge request opens never match the opened event.
   const reviewerOnOpen =
-    source === "github" &&
-    fields.event === "pr" &&
-    fields.conditions.some((c) => c.field === "reviewer");
+    (source === "github" && fields.event === "pr") ||
+    (source === "gitlab" && fields.event === "mr")
+      ? fields.conditions.some((c) => c.field === "reviewer")
+      : false;
   const scope = triggerScope(source, fields.event);
   const scopeOperators = triggerScopeOperators(source);
   const conditionFields = triggerConditionFields(source, fields.event);
