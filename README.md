@@ -4,7 +4,7 @@
 
 ### The open-source meta-harness for all your AI agents.
 
-Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
+Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Mistral Vibe, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
 
 [![PyPI version](https://img.shields.io/pypi/v/omnigent.svg)](https://pypi.org/project/omnigent/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/omnigent-ai/omnigent/blob/main/LICENSE)
@@ -31,7 +31,7 @@ Omnigent lets you:
 
 - **🤖 Supervise multiple agents.** Mix Claude Code, Codex, Cursor, OpenCode,
   Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok
-  Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
+  Build, Jcode, Mistral Vibe, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
   (defined in YAML) together in the same session. Ask one agent to review another's work, or split a task across
   agents that are each good at different things.
 
@@ -420,6 +420,53 @@ agents can declare their own passthrough variables.
 
 </details>
 
+<details>
+<summary>Mistral Vibe</summary>
+
+[Mistral Vibe](https://github.com/mistralai/mistral-vibe) is built in as the
+`vibe` harness. Omnigent drives `vibe-acp`, the Agent Client Protocol server
+that the `mistral-vibe` package installs beside the `vibe` TUI:
+
+```bash
+uv tool install mistral-vibe          # installs vibe and vibe-acp
+vibe-acp --setup                      # Mistral sign-in, or an API key
+omnigent run --harness vibe           # 'mistral-vibe' also works
+```
+
+Omnigent stores no Mistral credential. To use an API key instead of the stored
+sign-in, set `MISTRAL_API_KEY`; a host-managed runner also needs
+`OMNIGENT_RUNNER_ENV_PASSTHROUGH=MISTRAL_API_KEY`.
+
+Unlike the other builtin ACP rows, Vibe's model, thinking level and approval
+mode are driven from Omnigent:
+
+- **Model.** The picker lists the models Vibe is configured with, and an agent's
+  `model` (a Vibe model alias) is the launch model. Switching keeps the
+  transcript.
+- **Effort.** The effort control sets Vibe's thinking level, clamped to the
+  nearest level the current model offers.
+- **Permission mode.** Set `permission_mode` in the agent YAML:
+
+  | `permission_mode` | Vibe mode | Result |
+  |---|---|---|
+  | unset, `auto` | your Vibe default | approval cards for what Vibe asks about |
+  | `default`, `ask` | `ask` | approval cards for every tool Vibe gates |
+  | `acceptEdits` | `accept-edits` | file edits run; other tools ask |
+  | `bypassPermissions` | unchanged | Omnigent approves each request itself; policies still apply |
+  | `auto-approve` | `auto-approve` | Vibe stops asking, so Omnigent tool-call policies never run |
+
+  Prefer `bypassPermissions` for unattended runs. `auto-approve` fails the turn
+  if Vibe's `enable_auto_approve` setting is off.
+
+Vibe writes a model or thinking-level change to `~/.vibe/config.toml`, so a pick
+made here also becomes the default of your own `vibe`. Vibe reads a project's
+`.vibe/` config and `AGENTS.md` only in a workspace you have trusted in Vibe
+(`vibe --trust`). See
+[the integration notes](docs/VIBE_INTEGRATION_DESIGN.md) for what is not
+available through this harness.
+
+</details>
+
 #### 🐙 Polly and 🟠🔵 Debby
 
 Two example agents ship with the repo, and they make good first sessions:
@@ -798,7 +845,8 @@ executor:
                                # antigravity-native, copilot, devin-native,
                                # qwen, qwen-native, kimi, kimi-native, hermes,
                                # hermes-native, pi, pi-native, grok, jcode,
-                               # openai-agents, open-responses, acp:<slug>
+                               # vibe, openai-agents, open-responses,
+                               # acp:<slug>
 
 tools:
   # A local Python function (schema auto-generated from the signature)

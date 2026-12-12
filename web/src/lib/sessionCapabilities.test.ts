@@ -78,6 +78,14 @@ describe("effortLevelsForFamily", () => {
       "xhigh",
       "max",
     ]);
+    expect(effortLevelsForFamily("vibe")).toEqual([
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
   });
 
   it("offers no ladder for none, codex-native (per-model), unknown, or absent", () => {

@@ -2003,8 +2003,9 @@ def _build_acp_cli_spawn_env(
     Rows in :data:`omnigent.acp_cli_harnesses.ACP_CLI_HARNESSES` all run the
     shared ``omnigent/inner/acp_harness.py`` wrap; this maps a row + spec to
     the ``HARNESS_ACP_*`` vars it reads. Like goose/acp, a vendor ACP CLI owns
-    its own auth and model, so no provider/gateway credential and no model var
-    is wired. The binary resolves via the ``OMNIGENT_<NAME>_PATH`` env
+    its own auth, so no provider/gateway credential is wired; the spec model is
+    forwarded only for a row that declares ``model_override``. The binary
+    resolves via the ``OMNIGENT_<NAME>_PATH`` env
     override, then the config ``harness.<name>.command`` path, then PATH plus
     the common global install dirs.
 
@@ -2054,6 +2055,21 @@ def _build_acp_cli_spawn_env(
     permission_mode = spec.executor.config.get("permission_mode")
     if permission_mode is not None:
         env["HARNESS_ACP_PERMISSION_MODE"] = str(permission_mode)
+    if row.session_modes:
+        env["HARNESS_ACP_SESSION_MODES"] = ",".join(
+            f"{mode}={agent_mode}" for mode, agent_mode in row.session_modes
+        )
+    # A row that switches models over ACP launches on the spec model and
+    # returns to it when a pick is cleared; empty means the CLI's own default.
+    # A gateway-prefixed id is not a vendor model id, so it is dropped (as for
+    # goose) and the CLI's configured model applies.
+    if row.model_override:
+        model = _resolve_spec_model(spec)
+        if model is not None and model.startswith(("databricks-", "databricks/")):
+            model = None
+        if model is not None:
+            env["HARNESS_ACP_MODEL"] = model
+        env["HARNESS_ACP_DEFAULT_MODEL"] = model or ""
 
     # Managed-connect support for jcode: point it at a session-private JCODE_HOME
     # (with a config.toml pinning the gateway provider) + a fresh broker bearer. A

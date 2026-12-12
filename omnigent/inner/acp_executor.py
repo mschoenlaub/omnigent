@@ -88,6 +88,11 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.util.reasoning_effort import (
+    PI_THINKING_OFF,
+    nearest_pi_thinking_level,
+    to_pi_thinking_level,
+)
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -128,6 +133,9 @@ _ToolExecutor: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_AcpJsonObj
 # cases exactly this code. Any other code surfaces raw.
 _ACP_RESOURCE_NOT_FOUND_CODE = -32002
 
+# JSON-RPC "method not found": the agent does not implement the request at all.
+_ACP_METHOD_NOT_FOUND_CODE = -32601
+
 # ACP protocol constants (JSON-RPC 2.0 method names).
 _AGENT_METHOD_INITIALIZE = "initialize"
 _AGENT_METHOD_AUTHENTICATE = "authenticate"
@@ -167,6 +175,13 @@ _CONFIG_OPTION_MODEL = "model"
 # this shape and never sends ``config_option_update``, so an agent selected this
 # way is unreachable through ``session/set_config_option`` alone.
 _AGENT_METHOD_SET_MODEL = "session/set_model"
+# ACP ``session/set_mode`` — the mode API of an agent that returns ``modes``
+# from ``session/new`` without a ``mode`` config option.
+_AGENT_METHOD_SET_MODE = "session/set_mode"
+_UPDATE_CURRENT_MODE = "current_mode_update"
+# ACP config-option categories for the session mode and the reasoning level.
+_CONFIG_OPTION_MODE = "mode"
+_CONFIG_CATEGORY_THOUGHT_LEVEL = "thought_level"
 
 # ACP tool-call lifecycle statuses (the terminal ones close a tool card).
 _TOOL_STATUS_COMPLETED = "completed"
@@ -235,6 +250,12 @@ class AcpAgentConfig:
         it skips the human approval card for a request no policy had an opinion
         on, matching claude-sdk's ``can_use_tool`` gate. Policy still runs in
         every mode, so a DENY still blocks and an explicit ASK still prompts.
+        A value that :attr:`session_modes` maps also selects that mode on the
+        agent.
+    :param session_modes: ``(permission mode, ACP session mode id)`` pairs for
+        an agent whose own approval mode should follow the permission mode,
+        e.g. ``(("acceptEdits", "accept-edits"),)``. Empty (the default) leaves
+        the agent's mode alone, whatever the permission mode.
     :param inject_system_prompt: Fold the Omnigent system prompt into the first
         ACP turn (ACP has no dedicated system-prompt field). On by default. Set
         to ``False`` for agents like Pi forks (``omp``) that fully own their own
@@ -276,10 +297,15 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    session_modes: tuple[tuple[str, str], ...] = ()
 
 
 class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
+
+
+class _AcpSessionModeError(RuntimeError):
+    """A session mode the agent would not enter, before the ACP prompt is sent."""
 
 
 class _AcpRequestError(Exception):
@@ -529,6 +555,20 @@ class AcpExecutor(Executor):
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
         self._model_switch_supported: bool = True
+        # Ids an agent with a model option refused; never re-requested.
+        self._rejected_models: set[str] = set()
+        # The agent's session modes: its ids, the live one, and the config
+        # option that sets it (``None`` means ``session/set_mode``).
+        self._session_mode_ids: tuple[str, ...] = ()
+        self._active_session_mode: str | None = None
+        self._mode_config_option_id: str | None = None
+        # The agent's ``thought_level`` option: its id, the levels the live
+        # model offers, the live level, and the level the session started on.
+        self._effort_config_option_id: str | None = None
+        self._effort_levels: tuple[str, ...] = ()
+        self._active_effort_level: str | None = None
+        self._initial_effort_level: str | None = None
+        self._effort_overridden: bool = False
 
         # Parsed argv; the first token is the binary we resolve / sandbox.
         self._argv: list[str] = shlex.split(config.command)
@@ -1009,10 +1049,33 @@ class AcpExecutor(Executor):
         # otherwise leave it unknown until a later config_option_update, leaving the
         # server unable to attribute per-model token usage for the turn.
         if isinstance(result, dict):
+            # Modes first: a ``mode`` config option, when present, is the newer
+            # API for the same state and names how to set it.
+            self._note_session_modes(result.get("modes"))
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
         self._initial_model = self._active_model
+        self._initial_effort_level = self._active_effort_level
         return self._session_id
+
+    def _note_session_modes(self, modes: object) -> None:
+        """Record the session modes an agent returns from ``session/new``.
+
+        :param modes: The ``modes`` value from ``session/new``'s result, e.g.
+            ``{"currentModeId": "ask", "availableModes": [{"id": "ask"}]}``.
+        """
+        if not isinstance(modes, dict):
+            return
+        available = modes.get("availableModes")
+        if isinstance(available, list):
+            self._session_mode_ids = tuple(
+                entry["id"]
+                for entry in available
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+            )
+        current = modes.get("currentModeId")
+        if isinstance(current, str) and current:
+            self._active_session_mode = current
 
     def _note_session_models(self, models: object) -> None:
         """Record the model catalog an agent returns from ``session/new``.
@@ -1584,6 +1647,8 @@ class AcpExecutor(Executor):
         """Forget state that is only valid for the current ACP session."""
         self._session_id = None
         self._initial_model = None
+        self._initial_effort_level = None
+        self._effort_overridden = False
         self._system_prompt_sent = False
         self._advertised_models = None
         self._tool_names.clear()
@@ -1684,6 +1749,11 @@ class AcpExecutor(Executor):
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
 
+        elif update_type == _UPDATE_CURRENT_MODE:
+            current_mode = update.get("currentModeId")
+            if isinstance(current_mode, str) and current_mode:
+                self._active_session_mode = current_mode
+
         return events
 
     def _note_config_options(self, options: object) -> str | None:
@@ -1709,6 +1779,7 @@ class AcpExecutor(Executor):
             if not isinstance(opt_id, str):
                 continue
             self._config_option_ids.add(opt_id)
+            self._note_mode_or_effort_option(opt_id, opt)
             # An option literally named ``model`` wins; otherwise the first one
             # in the model category, so several matches resolve deterministically.
             if opt_id == _CONFIG_OPTION_MODEL or (
@@ -1725,6 +1796,143 @@ class AcpExecutor(Executor):
             return None
         self._active_model = current
         return current
+
+    def _note_mode_or_effort_option(self, option_id: str, option: _AcpJsonObject) -> None:
+        """Record a session-mode or thought-level config option and its live value.
+
+        Options are matched by ACP category, so an agent may name them anything
+        (Vibe calls its thought-level option ``thinking``).
+        """
+        category = option.get("category")
+        current = option.get("currentValue")
+        values = tuple(value for value, _name in _select_option_values(option.get("options")))
+        if category == _CONFIG_OPTION_MODE or option_id == _CONFIG_OPTION_MODE:
+            self._mode_config_option_id = option_id
+            if values:
+                self._session_mode_ids = values
+            if isinstance(current, str) and current:
+                self._active_session_mode = current
+        elif category == _CONFIG_CATEGORY_THOUGHT_LEVEL:
+            self._effort_config_option_id = option_id
+            if values:
+                self._effort_levels = values
+            if isinstance(current, str) and current:
+                self._active_effort_level = current
+
+    def _target_session_mode(self) -> str | None:
+        """The agent mode the configured permission mode selects, if any.
+
+        Only an explicit mapping selects a mode: an agent's own bypass mode
+        stops it asking, which hides its calls from policy, so it is never
+        entered just because its id matches a permission mode.
+        """
+        return dict(self._config.session_modes).get(self._config.permission_mode)
+
+    async def _apply_session_mode(self, session_id: str) -> None:
+        """Put the agent in the session mode the permission mode selects.
+
+        Runs before every prompt, so a mode the agent left on its own is
+        re-asserted. A mode the agent does not offer or refuses raises: running
+        the turn in some other approval mode would be a silent downgrade.
+
+        :param session_id: The live ACP session to reconfigure.
+        """
+        target = self._target_session_mode()
+        if target is None or target == self._active_session_mode:
+            return
+        if target not in self._session_mode_ids:
+            offered = ", ".join(self._session_mode_ids) or "none"
+            raise _AcpSessionModeError(
+                f"{self._config.name} does not offer the {target!r} mode (offered: {offered})."
+            )
+        if self._mode_config_option_id is not None:
+            response = await self._rpc(
+                _AGENT_METHOD_SET_CONFIG_OPTION,
+                {
+                    "sessionId": session_id,
+                    "configId": self._mode_config_option_id,
+                    "value": target,
+                },
+            )
+        else:
+            response = await self._rpc(
+                _AGENT_METHOD_SET_MODE, {"sessionId": session_id, "modeId": target}
+            )
+        if "error" in response:
+            raise _AcpSessionModeError(
+                f"{self._config.name} rejected the {target!r} mode: "
+                f"{response['error'].get('message', response['error'])}"
+            )
+        # Reports the agent queued before it replied predate the change; note
+        # them first so they cannot overwrite the value recorded below.
+        await self._drain_stale_queue()
+        # Trust an echoed value over the request; fall back to the request.
+        self._active_session_mode = target
+        result = response.get("result")
+        if isinstance(result, dict):
+            self._note_config_options(result.get("configOptions"))
+        if self._active_session_mode != target:
+            raise _AcpSessionModeError(
+                f"{self._config.name} selected the {self._active_session_mode!r} mode "
+                f"instead of {target!r}."
+            )
+        logger.info("acp[%s] session mode set to %s", self._config.name, target)
+
+    async def _apply_effort(self, session_id: str, effort: str | None) -> None:
+        """Set the agent's thought level from the turn's reasoning effort.
+
+        A pick is clamped to the nearest level the live model lists, since an
+        agent may accept (and persist) a level it cannot serve. Clearing the
+        pick restores the level the session started on. Best-effort: a refusal
+        is logged and the turn runs on the agent's current level.
+
+        :param session_id: The live ACP session to reconfigure.
+        :param effort: Canonical effort, e.g. ``"high"``; ``None`` for no pick.
+        """
+        option_id = self._effort_config_option_id
+        if option_id is None or not self._effort_levels:
+            return
+        if effort is None:
+            if not self._effort_overridden:
+                return
+            target = self._initial_effort_level
+            if target not in self._effort_levels:
+                return
+        else:
+            # Agents spell the ladder as pi does, ``off`` being canonical ``none``.
+            level = to_pi_thinking_level(effort)
+            # Only ``none`` may turn thinking off: a model listing just its own
+            # level names has no nearer rung, and is then left alone.
+            offered = tuple(
+                value
+                for value in self._effort_levels
+                if level == PI_THINKING_OFF or value != PI_THINKING_OFF
+            )
+            target = nearest_pi_thinking_level(level, offered)
+        if target is None or target == self._active_effort_level:
+            self._effort_overridden = effort is not None
+            return
+        response = await self._rpc(
+            _AGENT_METHOD_SET_CONFIG_OPTION,
+            {"sessionId": session_id, "configId": option_id, "value": target},
+        )
+        if "error" in response:
+            logger.warning(
+                "acp[%s] thought level %s rejected (%s); continuing on %s",
+                self._config.name,
+                target,
+                response["error"].get("message", response["error"]),
+                self._active_effort_level,
+            )
+            return
+        # As for the session mode: older queued reports must not win.
+        await self._drain_stale_queue()
+        self._active_effort_level = target
+        result = response.get("result")
+        if isinstance(result, dict):
+            self._note_config_options(result.get("configOptions"))
+        self._effort_overridden = effort is not None
+        logger.info("acp[%s] thought level set to %s", self._config.name, target)
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -1749,7 +1957,7 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"Model {model!r} is not in this ACP agent's configured model list."
             )
-        if model == self._active_model:
+        if model == self._active_model or model in self._rejected_models:
             return
         if not self._model_switch_supported:
             if available:
@@ -1790,7 +1998,15 @@ class AcpExecutor(Executor):
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
                 )
-            self._model_switch_supported = False
+            if (
+                self._model_config_option_id is None
+                or response["error"].get("code") == _ACP_METHOD_NOT_FOUND_CODE
+            ):
+                self._model_switch_supported = False
+            else:
+                # The agent can switch; it refused this id (e.g. a spec model
+                # from another vendor). Later picks must still go through.
+                self._rejected_models.add(model)
             logger.warning(
                 "acp[%s] model switch to %s rejected (%s); continuing on the current model",
                 self._config.name,
@@ -1950,6 +2166,15 @@ class AcpExecutor(Executor):
         # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
         await self._drain_stale_queue()
+        try:
+            await self._apply_session_mode(session_id)
+        except Exception as exc:  # noqa: BLE001
+            yield ExecutorError(
+                message=f"ACP permission mode failed: {describe_exception(exc)} "
+                "No prompt was sent; choose a permission mode the agent offers.",
+                retryable=False,
+            )
+            return
         if not self._system_prompt_sent:
             # The agent may report its live model just after session/new.
             self._initial_model = self._active_model
@@ -1975,6 +2200,13 @@ class AcpExecutor(Executor):
                 return
             self._model_switch_supported = False
             logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
+
+        # After the model: an agent's thought levels belong to its live model.
+        effort = config.extra.get("reasoning_effort") if config is not None else None
+        try:
+            await self._apply_effort(session_id, effort if isinstance(effort, str) else None)
+        except Exception as exc:  # noqa: BLE001 — effort is best-effort
+            logger.warning("acp[%s] thought level change failed: %s", self._config.name, exc)
 
         # A fresh ACP session holds no prior context. Captured before the latch
         # flips so we know whether to replay history into this turn.

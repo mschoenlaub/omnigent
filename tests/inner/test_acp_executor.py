@@ -1476,6 +1476,19 @@ def test_harness_wrap_reads_permission_mode(monkeypatch: pytest.MonkeyPatch) -> 
     assert isinstance(ex, AcpExecutor)
     assert ex._config.permission_mode == "bypassPermissions"
     assert ex._bypass_permissions is True
+    assert ex._config.session_modes == ()
+
+
+def test_harness_wrap_reads_session_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wrap decodes the row's mode map; a malformed entry is dropped."""
+    from omnigent.inner import acp_harness
+
+    monkeypatch.setenv("HARNESS_ACP_COMMAND", "vibe-acp")
+    monkeypatch.setenv("HARNESS_ACP_SESSION_MODES", "default=ask, acceptEdits=accept-edits,bad")
+    assert acp_harness._build_acp_executor()._config.session_modes == (
+        ("default", "ask"),
+        ("acceptEdits", "accept-edits"),
+    )
 
 
 def test_harness_wrap_permission_mode_defaults_to_auto(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1640,6 +1653,295 @@ async def test_model_override_rejection_latches_off_and_does_not_raise() -> None
     ex._rpc.reset_mock()
     await ex._apply_model_override("s1", "m3")
     ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_model_rejected_by_id_leaves_later_picks_working() -> None:
+    """
+    An agent that can switch but refuses one id keeps switching for other ids.
+
+    **What breaks if this fails**: a spec model from another vendor (the agent
+    answers "unknown model") turns the model picker into a silent no-op for the
+    rest of the process.
+    """
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(_model_option("m1", "m1", "m2"))
+    calls: list[str] = []
+
+    async def fake_rpc(method: str, params: dict, timeout: float | None = None) -> dict:
+        calls.append(params["value"])
+        if params["value"] == "foreign":
+            return {"error": {"code": -32602, "message": "Unknown model: foreign"}}
+        return {"result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("s1", "foreign")
+    assert ex._active_model == "m1"
+    # The refused id is not re-requested on the next turn...
+    await ex._apply_model_override("s1", "foreign")
+    # ...and a real pick still switches.
+    await ex._apply_model_override("s1", "m2")
+    assert calls == ["foreign", "m2"]
+    assert ex._active_model == "m2"
+
+
+# ---------------------------------------------------------------------------
+# reasoning effort (the ``thought_level`` config option)
+# ---------------------------------------------------------------------------
+
+
+def _thought_level_option(current: str, *levels: str) -> dict:
+    """A ``config_option_update`` advertising a thought-level option, as Vibe names it."""
+    return {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": current,
+                "options": [{"value": level} for level in levels],
+            }
+        ],
+    }
+
+
+def _echoing_config_rpc(calls: list[tuple[str, str]]):
+    """An ``_rpc`` stub that accepts every ``session/set_config_option``."""
+
+    async def fake_rpc(method: str, params: dict, timeout: float | None = None) -> dict:
+        assert method == "session/set_config_option"
+        calls.append((params["configId"], params["value"]))
+        return {"result": {}}
+
+    return fake_rpc
+
+
+@pytest.mark.asyncio
+async def test_effort_sets_the_nearest_listed_thought_level() -> None:
+    """
+    A pick is translated to the agent's spelling and clamped to a listed level.
+
+    **What breaks if this fails**: Vibe accepts any word as a thinking level and
+    writes it to the user's config, so an unlisted level (``xhigh`` on a model
+    that tops out at ``high``) would reach the provider as an invalid effort.
+    """
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(_thought_level_option("medium", "off", "low", "medium", "high"))
+    calls: list[tuple[str, str]] = []
+    ex._rpc = _echoing_config_rpc(calls)  # type: ignore[assignment]
+
+    await ex._apply_effort("s1", "xhigh")  # not listed: nearest is ``high``
+    await ex._apply_effort("s1", "high")  # already live: no request
+    await ex._apply_effort("s1", "none")  # canonical ``none`` is the agent's ``off``
+    assert calls == [("thinking", "high"), ("thinking", "off")]
+    assert ex._active_effort_level == "off"
+
+
+@pytest.mark.asyncio
+async def test_effort_never_turns_thinking_off_for_a_model_with_its_own_levels() -> None:
+    """
+    A pick other than ``none`` is not clamped to ``off``.
+
+    **What breaks if this fails**: Vibe lists a model's own level names beside
+    ``off``. ``off`` is then the only rung Omnigent can rank, so picking ``max``
+    would switch reasoning off instead of leaving the model's level alone.
+    """
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(_thought_level_option("deep", "off", "think", "deep"))
+    calls: list[tuple[str, str]] = []
+    ex._rpc = _echoing_config_rpc(calls)  # type: ignore[assignment]
+
+    await ex._apply_effort("s1", "max")
+    assert calls == []
+    await ex._apply_effort("s1", "none")
+    assert calls == [("thinking", "off")]
+
+
+@pytest.mark.asyncio
+async def test_clearing_effort_restores_the_starting_thought_level() -> None:
+    """Without a pick the agent's level is left alone; clearing a pick undoes it."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+
+    async def new_session(method: str, params: dict, timeout: float | None = None) -> dict:
+        return {
+            "result": {
+                "sessionId": "s1",
+                "configOptions": _thought_level_option("low", "low", "medium", "high")[
+                    "configOptions"
+                ],
+            }
+        }
+
+    ex._rpc = new_session  # type: ignore[assignment]
+    await ex._ensure_session()
+    calls: list[tuple[str, str]] = []
+    ex._rpc = _echoing_config_rpc(calls)  # type: ignore[assignment]
+
+    await ex._apply_effort("s1", None)
+    assert calls == []
+    await ex._apply_effort("s1", "high")
+    await ex._apply_effort("s1", None)
+    assert calls == [("thinking", "high"), ("thinking", "low")]
+
+
+@pytest.mark.asyncio
+async def test_effort_is_ignored_without_a_thought_level_option() -> None:
+    """An agent with no thought-level option gets no request at all."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(_model_option("m1", "m1"))
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+    await ex._apply_effort("s1", "high")
+    ex._rpc.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# session mode (the agent's own approval mode)
+# ---------------------------------------------------------------------------
+
+_VIBE_LIKE_MODES = (("default", "ask"), ("auto-approve", "auto-approve"))
+
+
+def _mode_option(current: str, *modes: str) -> dict:
+    """A ``config_option_update`` advertising the agent's session modes."""
+    return {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+            {
+                "id": "mode",
+                "category": "mode",
+                "currentValue": current,
+                "options": [{"value": mode} for mode in modes],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_mapped_permission_mode_selects_the_agents_session_mode() -> None:
+    """
+    A mapped permission mode puts the agent in its own mode, once.
+
+    **What breaks if this fails**: ``permission_mode: default`` runs under
+    whatever approval mode the user's vendor config names, e.g. an auto-approve
+    default that sends no permission request, so no policy ever sees a call.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", permission_mode="default", session_modes=_VIBE_LIKE_MODES)
+    )
+    ex._handle_session_update(_mode_option("accept-edits", "ask", "accept-edits", "auto-approve"))
+    calls: list[tuple[str, str]] = []
+    ex._rpc = _echoing_config_rpc(calls)  # type: ignore[assignment]
+
+    await ex._apply_session_mode("s1")
+    await ex._apply_session_mode("s1")  # already there: no second request
+    assert calls == [("mode", "ask")]
+
+    # The agent left the mode on its own; the next turn puts it back.
+    ex._handle_session_update({"sessionUpdate": "current_mode_update", "currentModeId": "plan"})
+    await ex._apply_session_mode("s1")
+    assert calls == [("mode", "ask"), ("mode", "ask")]
+
+
+@pytest.mark.asyncio
+async def test_report_queued_before_the_mode_reply_does_not_undo_it() -> None:
+    """
+    A mode report the agent sent before answering the switch is older state.
+
+    Vibe reports its starting options shortly after ``session/new``, which can
+    land between our request and its reply. Read after the reply, that report
+    would mark the session as back in the old mode and re-send the switch on
+    every turn.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", permission_mode="default", session_modes=_VIBE_LIKE_MODES)
+    )
+    ex._handle_session_update(_mode_option("accept-edits", "ask", "accept-edits"))
+
+    async def fake_rpc(method: str, params: dict, timeout: float | None = None) -> dict:
+        ex._queue.put_nowait(
+            {
+                "method": "session/update",
+                "params": {"update": _mode_option("accept-edits", "ask", "accept-edits")},
+            }
+        )
+        return {"result": {}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_session_mode("s1")
+    assert ex._active_session_mode == "ask"
+    assert ex._queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_modes", [(), _VIBE_LIKE_MODES])
+async def test_bypass_permissions_never_enters_the_agents_own_mode(
+    session_modes: tuple[tuple[str, str], ...],
+) -> None:
+    """
+    ``bypassPermissions`` stays Omnigent's per-request answer.
+
+    The agent here even offers a mode with the same id. Entering it would stop
+    the agent asking, and a call the agent never asks about never reaches policy.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="x", permission_mode="bypassPermissions", session_modes=session_modes
+        )
+    )
+    ex._handle_session_update(_mode_option("default", "default", "bypassPermissions"))
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+    await ex._apply_session_mode("s1")
+    ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_session_mode_the_agent_withholds_fails_before_the_prompt() -> None:
+    """
+    A mapped mode the agent does not offer raises instead of running elsewhere.
+
+    Vibe drops ``auto-approve`` from its modes when an administrator disables it.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", permission_mode="auto-approve", session_modes=_VIBE_LIKE_MODES)
+    )
+    ex._handle_session_update(_mode_option("ask", "ask", "accept-edits"))
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+    with pytest.raises(acp_executor_module._AcpSessionModeError, match="auto-approve"):
+        await ex._apply_session_mode("s1")
+    ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_session_mode_uses_set_mode_without_a_mode_config_option() -> None:
+    """An agent advertising only ``modes`` in ``session/new`` is driven by ``session/set_mode``."""
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="x",
+            omnigent_mcp=False,
+            permission_mode="default",
+            session_modes=_VIBE_LIKE_MODES,
+        )
+    )
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method: str, params: dict, timeout: float | None = None) -> dict:
+        calls.append((method, params))
+        if method == "session/new":
+            return {
+                "result": {
+                    "sessionId": "s1",
+                    "modes": {
+                        "currentModeId": "code",
+                        "availableModes": [{"id": "code"}, {"id": "ask"}],
+                    },
+                }
+            }
+        return {"result": {}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_session_mode(await ex._ensure_session())
+    assert calls[-1] == ("session/set_mode", {"sessionId": "s1", "modeId": "ask"})
+    assert ex._active_session_mode == "ask"
 
 
 @pytest.mark.asyncio

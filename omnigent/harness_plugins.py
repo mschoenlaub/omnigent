@@ -11,7 +11,7 @@ import importlib
 import importlib.metadata
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast
 
 from omnigent._wrapper_labels import (
@@ -771,8 +771,11 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
 
 # Builtin ACP CLI harnesses (omnigent/acp_cli_harnesses.py) run through the
 # same generic wrap as the "acp" harness, so they share its declared profile.
-for _acp_cli_name in ACP_CLI_HARNESSES:
-    _BUILTIN_CAPABILITIES[_acp_cli_name] = _BUILTIN_CAPABILITIES["acp"]
+# A row whose CLI exposes ACP's thought-level option also declares its ladder.
+for _acp_cli_name, _acp_cli_row in ACP_CLI_HARNESSES.items():
+    _BUILTIN_CAPABILITIES[_acp_cli_name] = replace(
+        _BUILTIN_CAPABILITIES["acp"], effort=_acp_cli_row.effort
+    )
 
 
 _BUILTIN_CONTRIBUTION = HarnessContribution(
@@ -923,6 +926,12 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         for spelling in (name, *row.aliases)
     },
     model_env_keys={
+        # Rows that switch models over ACP read the shared wrap's model var.
+        **{
+            name: "HARNESS_ACP_MODEL"
+            for name, row in ACP_CLI_HARNESSES.items()
+            if row.model_override
+        },
         "acp": "HARNESS_ACP_MODEL",
         "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",

@@ -42,6 +42,7 @@ const EFFORT_FAMILY_LEVELS: Readonly<Record<string, readonly string[]>> = {
   gemini: ["low", "medium", "high"],
   copilot: ["low", "medium", "high", "xhigh"],
   pi: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  vibe: ["none", "low", "medium", "high", "xhigh", "max"],
 };
 
 /**
