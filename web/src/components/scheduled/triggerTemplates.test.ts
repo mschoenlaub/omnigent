@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
   compileGithubQuery,
+  compileGitlabQuery,
   decodeTriggerPrompt,
   encodeTriggerPrompt,
   compileJiraJql,
@@ -15,6 +16,7 @@ import {
   MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
   parseGithubReviewer,
+  parseGitlabReviewer,
   promptMayRunSavedWorkflow,
   isTaskSessionTriggerPrompt,
   hasTriggerHeader,
@@ -1456,6 +1458,7 @@ describe("trigger header", () => {
     jira: [LABEL_OMNIGENT, { field: "assignee", operator: "empty", value: "" }],
     slack: [{ field: "text", operator: "contains", value: "hi" }],
     github: [{ field: "author", operator: "is_not", value: "bot" }],
+    gitlab: [{ field: "label", operator: "is", value: "bug" }],
     linear: [{ field: "status", operator: "is", value: "Triage" }],
     pagerduty: [{ field: "urgency", operator: "is", value: "high" }],
     google_calendar: [{ field: "external", operator: "not_empty", value: "" }],
@@ -1464,6 +1467,7 @@ describe("trigger header", () => {
     jira: "created",
     slack: "posted",
     github: "pr",
+    gitlab: "mr",
     linear: "created",
     pagerduty: "triggered",
     google_calendar: "ended",
@@ -1608,6 +1612,7 @@ describe("trigger header", () => {
       jira: "ES",
       slack: "triage",
       github: "example/project",
+      gitlab: "example/project",
       linear: "ENG",
       pagerduty: "Checkout",
       google_calendar: "primary",
@@ -2718,4 +2723,126 @@ it("keeps the intake lookup, source-write and quoted-name contract", () => {
   );
   expect(instructions).toContain("does not guarantee exactly-once intake");
   expect(instructions).toContain("Do not post comments or notes back to the source");
+});
+
+describe("GitLab trigger template", () => {
+  it("is registered as a trigger source with GitLab as its service name", () => {
+    expect(TRIGGER_SOURCES).toContain("gitlab");
+    expect(triggerPromptSource(renderTriggerPrompt("gitlab", fields({ scope: "acme/app" }), CTX))).toBe(
+      "gitlab",
+    );
+  });
+
+  it("builds the GitLab search from the project, event and conditions", () => {
+    const prompt = renderTriggerPrompt(
+      "gitlab",
+      fields({
+        event: "issue",
+        scope: "acme/app",
+        conditions: [{ field: "label", operator: "is", value: "bug" }],
+      }),
+      CTX,
+    );
+    expect(prompt).toContain("Watch: new GitLab issues matching: project:acme/app type:issue label:bug");
+    expect(prompt).toContain(
+      "starts one Omnigent session for each newly created issue that matches.",
+    );
+    expect(prompt).toContain('glab api "projects/<id>/issues" -F created_after=<that time in ISO 8601>');
+    expect(prompt).toContain('title "GitLab <group/project>!<iid>"');
+    // The account check leads the manager steps and the worker instructions.
+    const [manager, worker] = prompt.split("Instructions for each session:\n");
+    for (const instructions of [manager, worker]) {
+      expect(instructions).toContain("glab auth status");
+      expect(instructions).toContain("GITLAB_TOKEN");
+      expect(instructions).toContain("do not treat an access failure as no matches");
+    }
+    expect(prompt).toContain("this automation needs the GitLab CLI (glab) or a GitLab MCP server");
+
+    const either = renderTriggerPrompt(
+      "gitlab",
+      fields({ event: "any", scope: "acme/app, acme/other", conditions: [] }),
+      CTX,
+    );
+    expect(either).toContain(
+      "Watch: new GitLab issues or merge requests matching: project:acme/app project:acme/other",
+    );
+  });
+
+  it("compiles reviewer and assignee conditions into GitLab qualifiers", () => {
+    expect(
+      compileGitlabQuery(
+        fields({
+          event: "mr",
+          scope: "acme/app",
+          conditions: [
+            { field: "assignee", operator: "is", value: "me" },
+            { field: "reviewer", operator: "is_not", value: "@alice" },
+          ],
+        }),
+      ),
+    ).toBe("project:acme/app type:merge_request assignee:@me -reviewer:alice");
+    // An unassigned item has no search qualifier; the search step checks each result.
+    expect(
+      compileGitlabQuery(
+        fields({
+          event: "issue",
+          scope: "acme/app",
+          conditions: [{ field: "assignee", operator: "empty", value: "" }],
+        }),
+      ),
+    ).toBe("project:acme/app type:issue");
+  });
+
+  it("reads the review queue and keys each session by its reviewer note", () => {
+    const prompt = renderTriggerPrompt(
+      "gitlab",
+      fields({ event: "review", scope: "acme/app", conditions: [], target: "me", linkBack: false }),
+      CTX,
+    );
+    expect(prompt).toContain(
+      "starts one Omnigent session for each new review request that matches.",
+    );
+    expect(prompt).toContain(
+      "Watch: review requests for you on GitLab merge requests matching: project:acme/app type:merge_request state:opened reviewer:@me",
+    );
+    expect(prompt).toContain('title "GitLab <group/project>!<iid> review <note id>"');
+    expect(prompt).toContain("Watching since:");
+    expect(prompt).toContain('Skip merge requests whose title starts with "Draft:" or "[Draft]"');
+  });
+
+  it.each([
+    ["me", true],
+    ["@alice", true],
+    ["alice", true],
+    ["group/team", true],
+    ["group/sub/team", true],
+    ["not a reviewer!", false],
+  ])("accepts %j as a GitLab reviewer: %s", (reviewer, valid) => {
+    expect(
+      triggerFieldsComplete(fields({ event: "review", scope: "acme/app", target: reviewer }), "gitlab"),
+    ).toBe(valid);
+    expect(parseGitlabReviewer(reviewer) !== null).toBe(valid);
+  });
+
+  it("round-trips a GitLab trigger through its header", () => {
+    const saved = encodeTriggerPrompt(
+      {
+        ...emptyTriggerFields("gitlab"),
+        source: "gitlab",
+        event: "mr",
+        scope: "acme/app",
+        conditions: [{ field: "label", operator: "is", value: "bug" }],
+        instructions: "Reproduce and open a merge request.",
+        linkBack: true,
+        worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
+      },
+      CTX,
+    );
+    const decoded = decodeTriggerPrompt(saved);
+    expect(decoded?.source).toBe("gitlab");
+    expect(decoded?.event).toBe("mr");
+    expect(decoded?.scope).toBe("acme/app");
+    // A header edited outside the form no longer decodes.
+    expect(decodeTriggerPrompt(saved.replace("acme/app", "acme/other"))).toBeNull();
+  });
 });

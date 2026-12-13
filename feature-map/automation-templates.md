@@ -14,7 +14,7 @@ to customize.
 - `preview`: empty and populated lists show suggested automations in the All
   filter with no search; searches and Active/Paused filters hide the preview.
 - `create`: New automation opens with Trigger type set to Schedule. Choose
-  Jira, Slack, GitHub, Linear, PagerDuty, or Google Calendar in the same form to configure matching
+  Jira, Slack, GitHub, GitLab, Linear, PagerDuty, or Google Calendar in the same form to configure matching
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
@@ -37,12 +37,25 @@ to customize.
   Switching between channel and people events clears the scope; DMs hide Author.
 - `change-events`: GitHub **Review requested from [reviewer]** (me, a username, or
   `org/team`; required) fires on each request or re-request on open, non-draft pull
-  requests, and Jira **Assignee changed to [assignee]** (empty means anyone) fires on
-  each assignment. Both skip changes made before the automation existed (a "Watching
+  requests, GitLab **Review requested from [reviewer]** (me, a username, or a
+  `group/path`; required) does the same on open, non-draft merge requests, and Jira
+  **Assignee changed to [assignee]** (empty means anyone) fires on
+  each assignment. All skip changes made before the automation existed (a "Watching
   since" line, kept in every reply, bounds the search overlap), show their own
   help text, and hide the Assignee condition; review requests start with link-back off.
-  Pull request opened gains an optional Reviewer filter with a hint that it only sees
-  reviewers requested before the first check after opening.
+  Pull request opened and Merge request opened gain an optional Reviewer filter with a
+  hint that it only sees reviewers requested before the first check after opening.
+- `gitlab`: GitLab watches `group/project` (equals or in a list) and offers **Issue
+  opened**, **Merge request opened**, both, or **Review requested**. Conditions compile
+  to GitLab advanced-search qualifiers (`project:`, `type:`, `label:`, `author:`,
+  `assignee:`, `reviewer:`); an unassigned Assignee is checked per result because the
+  list endpoints don't take qualifiers. The manager searches with glab (resolving each
+  project, then listing with `created_after` oldest first, or the global `search`
+  scope), reads system notes for review-request events, titles workers
+  `GitLab <group/project>!<iid> [review <note id>]`, and comments the session link with
+  `glab issue/mr note`. The form notes the GitLab CLI (glab) or a GitLab MCP server, and
+  GitLab.com templates verify project access with `glab auth status`, scoping a chosen
+  account's token per command with `GITLAB_TOKEN`.
 - `google-calendar`: Google Calendar reads "Invite received on calendar primary", with no
   operator and the first condition row opening "where". **Meeting ended** fires once per
   occurrence and skips all-day, declined and earlier meetings. Calendars are typed by name
@@ -53,7 +66,7 @@ to customize.
   doesn't equal, is empty, or is set. Create stays disabled and the incomplete-condition
   hint shows until the row has a name, even for is empty and is set.
 - `link-posting`: a checkbox below the trigger controls posting the session link
-  back to Jira, Slack, GitHub, Linear, PagerDuty (as an incident note), or Google
+  back to Jira, Slack, GitHub, GitLab, Linear, PagerDuty (as an incident note), or Google
   Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
   later replies in a handled message's thread to the session that handled it. The
@@ -205,7 +218,7 @@ to customize.
   such as hourly 9 AM to 5 PM on weekdays, opens on RRULE, and an edit that leaves it alone
   saves it unchanged. Summaries show such rules as written. Rules with `COUNT=1` stay
   unsupported in the form.
-- `capabilities`: Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar templates require session continuity
+- `capabilities`: Jira, Slack, GitHub, GitLab, Linear, PagerDuty, and Google Calendar templates require session continuity
   and orchestration. Unsupported servers still allow creation from scratch.
 - `tools-note`: the form says which tools the agent needs where the task runs,
   except on an Arclet sandbox, which already has them. Neither the template form
