@@ -61,6 +61,9 @@ class EffortFamily(str, Enum):
     # The real codex process is the per-model authority on reasoning levels
     # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
     CODEX_NATIVE = "codex-native"
+    # Mistral Vibe's thinking levels; each model lists a subset, and the ACP
+    # executor clamps a pick to the nearest level the live model offers.
+    VIBE = "vibe"
 
 
 class ModelFamily(str, Enum):

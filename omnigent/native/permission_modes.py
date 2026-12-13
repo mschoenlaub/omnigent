@@ -66,6 +66,7 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
         "yolo",  # cursor-native
         "skip",  # antigravity-native
         "dangerous",  # devin-native
+        "auto-approve",  # vibe (the CLI's own bypass; it sends no permission request)
     }
 )
 

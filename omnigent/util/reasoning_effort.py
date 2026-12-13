@@ -40,6 +40,10 @@ COPILOT_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 # clear-to-default sentinel — so :func:`to_pi_thinking_level` translates.
 PI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 
+# Mistral Vibe's ``thinking`` ladder is ``off|low|medium|high|xhigh|max``; its
+# ``off`` is canonical ``none``, as with pi.
+VIBE_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
 #: pi's spelling of "no thinking", i.e. canonical ``none``.
 PI_THINKING_OFF = "off"
 
@@ -141,6 +145,7 @@ def efforts_for_harness(harness: str | None) -> frozenset[str] | None:
         EffortFamily.COPILOT: COPILOT_EFFORTS,
         EffortFamily.PI: PI_EFFORTS,
         EffortFamily.CODEX_NATIVE: CODEX_NATIVE_EFFORTS,
+        EffortFamily.VIBE: VIBE_EFFORTS,
     }.get(capabilities.effort, frozenset())
 
 

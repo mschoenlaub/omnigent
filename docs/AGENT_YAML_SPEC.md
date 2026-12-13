@@ -83,11 +83,13 @@ Canonical `executor.harness` ids:
 | Pi | `pi` | `pi-native` |
 | Grok Build | `grok` | — |
 | Jcode | `jcode` | — |
+| Mistral Vibe | `vibe` | — |
 | OpenAI | `openai-agents`, `open-responses` | — |
 | Custom ACP agent | `acp:<slug>` | — |
 
 Aliases such as `claude`, `opencode`, `devin`, `agy`, `github-copilot`,
-`kimi-code`, `qwen-code`, `grok-build` and `native-goose` resolve to these ids.
+`kimi-code`, `qwen-code`, `grok-build`, `mistral-vibe` and `native-goose` resolve
+to these ids.
 
 Set the Databricks profile under `executor.auth`. The older top-level
 `executor.profile` shorthand is legacy and should not be used in new specs.
@@ -421,6 +423,34 @@ steps.
 executor:
   harness: grok                # or: jcode
 ```
+
+### Mistral Vibe
+
+`harness: vibe` (aliases `mistral-vibe`, `vibe-acp`) drives `vibe-acp` through
+the same generic ACP wrap. Vibe owns its auth (`vibe-acp --setup`, or
+`MISTRAL_API_KEY`), but its model, thinking level and approval mode are set
+from Omnigent through ACP session config options:
+
+```yaml
+executor:
+  harness: vibe
+  model: <vibe-model-alias>    # optional; an alias from your Vibe config
+  config:
+    permission_mode: acceptEdits
+```
+
+- `model` is the launch model and the one restored when a `/model` pick is
+  cleared. Omit it for Vibe's own active model. A model Vibe does not know is
+  skipped with a warning and the session stays on Vibe's model.
+- The session's reasoning effort sets Vibe's thinking level (`none` is Vibe's
+  `off`), clamped to the nearest level the current model lists.
+- `permission_mode` selects Vibe's approval mode: `default` or `ask` → `ask`,
+  `acceptEdits` → `accept-edits`, `auto-approve` → `auto-approve`. Unset leaves
+  Vibe's own default. `bypassPermissions` leaves Vibe's mode alone and has
+  Omnigent approve each request, so tool-call policies still run; under
+  `auto-approve` Vibe sends no permission requests and they do not.
+
+See the README's *Mistral Vibe* section for install steps.
 
 ## Qwen Code
 

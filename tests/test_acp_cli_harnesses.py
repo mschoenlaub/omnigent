@@ -13,6 +13,7 @@ Two halves:
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import shlex
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, AcpCliHarness
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_capabilities import EffortFamily
 from omnigent.harness_install_spec import HarnessInstallSpec
 from omnigent.harness_plugins import (
     harness_capabilities,
@@ -28,12 +30,16 @@ from omnigent.harness_plugins import (
     harness_labels,
     harness_modules,
     install_specs,
+    model_env_keys,
     valid_harnesses,
 )
+from omnigent.inner import acp_executor
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.models.model_override import harness_supports_model_override
 from omnigent.onboarding.harness_install import ui_setup_steps
 from omnigent.runtime.workflow import _build_acp_cli_spawn_env
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.util.reasoning_effort import efforts_for_harness
 
 _FAKE_ROW = AcpCliHarness(
     install=HarnessInstallSpec(
@@ -53,6 +59,7 @@ def _spec(
     os_env: OSEnvSpec | None = None,
     *,
     permission_mode: str | None = None,
+    model: str | None = None,
 ) -> AgentSpec:
     config: dict[str, object] = {"harness": harness}
     if permission_mode is not None:
@@ -61,7 +68,7 @@ def _spec(
         spec_version=1,
         name=f"test-{harness}",
         instructions="Test agent.",
-        executor=ExecutorSpec(type="omnigent", config=config),
+        executor=ExecutorSpec(type="omnigent", config=config, model=model),
         os_env=os_env,
     )
 
@@ -310,8 +317,18 @@ def test_catalog_row_is_fully_registered(name: str) -> None:
         assert caps[name].subagents is True, name
         assert dataclasses.replace(caps[name], subagents=caps["acp"].subagents) == caps["acp"]
     else:
-        # Same declared profile as the generic "acp" harness they run through.
-        assert caps[name] == caps["acp"]
+        # Same declared profile as the generic "acp" harness they run through,
+        # except the effort ladder a row declares for the executor to apply.
+        assert caps[name].effort is row.effort
+        assert dataclasses.replace(caps[name], effort=caps["acp"].effort) == caps["acp"]
+    if row.effort is not EffortFamily.NONE:
+        # A declared ladder puts a dial in the composer, so the pick must be
+        # accepted by the runner's filter and read by the executor.
+        assert efforts_for_harness(name)
+        assert "reasoning_effort" in inspect.getsource(acp_executor)
+    # Only a row that switches models over ACP may accept a model override.
+    assert (model_env_keys().get(name) == "HARNESS_ACP_MODEL") is row.model_override
+    assert harness_supports_model_override(name) is row.model_override
     assert install_specs()[name] == row.install
     for spelling in (name, *row.aliases):
         assert harness_install_keys()[spelling] == name
@@ -408,6 +425,56 @@ def test_spawn_env_forwards_permission_mode(monkeypatch: pytest.MonkeyPatch) -> 
     assert "HARNESS_ACP_PERMISSION_MODE" not in _build_acp_cli_spawn_env(
         _spec("fakecli"), harness="fakecli"
     )
+
+
+def test_spawn_env_forwards_model_and_session_modes_for_an_opted_in_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row that drives ACP config options gets its launch model and mode map.
+
+    The default model is always sent for such a row (empty when the spec names
+    none), so clearing a ``/model`` pick returns to the spec model, not to
+    whichever override the process happened to launch with.
+    """
+    row = dataclasses.replace(
+        _FAKE_ROW,
+        model_override=True,
+        session_modes=(("default", "ask"), ("acceptEdits", "accept-edits")),
+    )
+    monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", row)
+    monkeypatch.setattr(
+        "omnigent._platform.resolve_cli_binary", lambda _b, **k: "/usr/bin/fakecli"
+    )
+
+    env = _build_acp_cli_spawn_env(_spec("fakecli", model="large-latest"), harness="fakecli")
+    assert env["HARNESS_ACP_MODEL"] == "large-latest"
+    assert env["HARNESS_ACP_DEFAULT_MODEL"] == "large-latest"
+    assert env["HARNESS_ACP_SESSION_MODES"] == "default=ask,acceptEdits=accept-edits"
+
+    env = _build_acp_cli_spawn_env(_spec("fakecli"), harness="fakecli")
+    assert "HARNESS_ACP_MODEL" not in env
+    assert env["HARNESS_ACP_DEFAULT_MODEL"] == ""
+    # A gateway-prefixed id is not a vendor model id.
+    env = _build_acp_cli_spawn_env(
+        _spec("fakecli", model="databricks-some-model"), harness="fakecli"
+    )
+    assert "HARNESS_ACP_MODEL" not in env
+
+
+def test_vibe_own_bypass_counts_as_approval_skipping() -> None:
+    """Vibe's ``auto-approve`` sends no permission request, so nothing reviews a call.
+
+    Automations and Factory roles refuse approval-skipping modes by this set; a
+    mode missing from it would run unattended through an agent default.
+    """
+    from omnigent.factory.agent_rules import spec_skips_approval
+    from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+
+    modes = dict(ACP_CLI_HARNESSES["vibe"].session_modes)
+    assert modes["auto-approve"] == "auto-approve"
+    assert "auto-approve" in APPROVAL_SKIPPING_PERMISSION_MODES
+    assert spec_skips_approval(_spec("vibe", permission_mode="auto-approve"))
+    assert not spec_skips_approval(_spec("vibe", permission_mode="default"))
 
 
 # ---------------------------------------------------------------------------

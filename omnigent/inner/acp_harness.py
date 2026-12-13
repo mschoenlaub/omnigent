@@ -46,6 +46,9 @@ Env vars read at startup:
 - ``HARNESS_ACP_PERMISSION_MODE``: Omnigent permission stance, ``auto`` (default) or
   ``bypassPermissions`` — the latter skips the approval card for a tool call no
   policy had an opinion on, so a headless agent runs without parking on prompts.
+- ``HARNESS_ACP_SESSION_MODES``: comma-separated ``permission-mode=agent-mode``
+  pairs, e.g. ``acceptEdits=accept-edits``. A mapped permission mode also puts
+  the agent in that ACP session mode; unset leaves the agent's mode alone.
 - ``HARNESS_ACP_INJECT_SYSTEM_PROMPT``: ``"0"`` to skip folding the Omnigent system
   prompt into the first ACP turn. Recommended for Pi-fork agents (e.g. ``omp``) that
   fully own their own system prompt — prepending Omnigent's text can cause the agent's
@@ -84,6 +87,7 @@ _ENV_CWD = "HARNESS_ACP_CWD"
 _ENV_OS_ENV = "HARNESS_ACP_OS_ENV"
 _ENV_ENV_PASSTHROUGH = "HARNESS_ACP_ENV_PASSTHROUGH"
 _ENV_PERMISSION_MODE = "HARNESS_ACP_PERMISSION_MODE"
+_ENV_SESSION_MODES = "HARNESS_ACP_SESSION_MODES"
 _DEFAULT_PERMISSION_MODE = "auto"
 
 
@@ -113,6 +117,12 @@ def _csv_names(env_name: str) -> tuple[str, ...]:
         if name and name not in names:
             names.append(name)
     return tuple(names)
+
+
+def _session_modes() -> tuple[tuple[str, str], ...]:
+    """Parse ``permission-mode=agent-mode`` pairs; malformed entries are skipped."""
+    pairs = (entry.partition("=") for entry in _csv_names(_ENV_SESSION_MODES))
+    return tuple((mode, agent_mode) for mode, _sep, agent_mode in pairs if mode and agent_mode)
 
 
 def _resolve_os_env() -> OSEnvSpec:
@@ -154,6 +164,7 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
         env_unset=_csv_names(_ENV_ENV_UNSET),
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
+        session_modes=_session_modes(),
     )
     return AcpExecutor(config=config, cwd=cwd, os_env=_resolve_os_env(), extension=extension)
 

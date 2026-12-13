@@ -20,9 +20,11 @@ Every row runs through the shared generic wrap
 AcpExecutor` — the same code path a user-configured ``acp:<slug>`` agent uses.
 To promote a new ACP-speaking vendor CLI to a builtin harness, add one row and
 its docs; do not add a new inner module, registry entries, or a per-harness
-spawn-env builder. Rows own their auth and model selection (``OWN_AUTH``): no
-Omnigent credential or model override is wired, so a ``/model`` pick is
-rejected up front rather than silently dropped.
+spawn-env builder. Rows own their auth (``OWN_AUTH``): no Omnigent credential is
+wired. By default a row also owns its model, so a ``/model`` pick is rejected up
+front rather than silently dropped; a row whose CLI exposes the standard ACP
+session config options opts into more with ``model_override``, ``effort`` and
+``session_modes``.
 
 The generic ACP spawn env is deny-by-default. Each row declares the variable
 names its CLI needs in ``env_passthrough``. Spec declarations and the host owner's
@@ -30,8 +32,9 @@ names its CLI needs in ``env_passthrough``. Spec declarations and the host owner
 provider variables stay filtered. Vendors that read stored credentials from
 disk (Devin, Grok's OAuth login) need no environment grant.
 
-This module stays import-light (stdlib + :mod:`omnigent.harness_install_spec`)
-so the registry, onboarding, and runner layers can all read it without cycles.
+This module stays import-light (stdlib, :mod:`omnigent.harness_install_spec`
+and :mod:`omnigent.harness_capabilities`) so the registry, onboarding, and
+runner layers can all read it without cycles.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass
 
+from omnigent.harness_capabilities import EffortFamily
 from omnigent.harness_install_spec import HarnessInstallSpec
 
 
@@ -61,6 +65,14 @@ class AcpCliHarness:
         for its own auth, e.g. ``("XAI_API_KEY",)``. The ACP spawn env is
         deny-by-default, so a key the row's ``auth_hint`` advertises is
         dropped before the CLI starts unless it is named here.
+    :param model_override: The CLI switches models through ACP (a ``model``
+        config option or ``session/set_model``), so a spec ``executor.model``,
+        a ``/model`` pick and a sub-agent ``model`` are forwarded to it.
+    :param effort: The effort ladder to offer, for a CLI that exposes the ACP
+        ``thought_level`` config option. ``NONE`` shows no effort control.
+    :param session_modes: ``(permission mode, ACP session mode id)`` pairs, e.g.
+        ``(("acceptEdits", "accept-edits"),)``. An unmapped permission mode
+        leaves the CLI's own mode alone.
     """
 
     install: HarnessInstallSpec
@@ -68,6 +80,9 @@ class AcpCliHarness:
     aliases: tuple[str, ...] = ()
     omnigent_mcp: bool = True
     env_passthrough: tuple[str, ...] = ()
+    model_override: bool = False
+    effort: EffortFamily = EffortFamily.NONE
+    session_modes: tuple[tuple[str, str], ...] = ()
 
     @property
     def label(self) -> str:
@@ -126,5 +141,36 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         ),
         args=("acp",),
         omnigent_mcp=False,
+    ),
+    # Mistral Vibe drives ``vibe-acp``, the ACP server the ``mistral-vibe``
+    # package installs beside the ``vibe`` TUI. It signs in through
+    # ``vibe-acp --setup`` or ``MISTRAL_API_KEY``; Omnigent stores no
+    # credential. Its approval mode, model and thinking level are standard ACP
+    # session config options, so the row opts into all three. ``default`` maps
+    # to ``ask`` so every permission-worthy call reaches Omnigent policy;
+    # ``auto-approve`` is Vibe's own bypass, which stops it asking at all.
+    "vibe": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Mistral Vibe",
+            "vibe-acp",
+            None,
+            login_args=("--setup",),
+            install_hint="uv tool install mistral-vibe",
+            auth_hint=(
+                "run `vibe-acp --setup` (Mistral sign-in or API key) or forward "
+                "MISTRAL_API_KEY with `OMNIGENT_RUNNER_ENV_PASSTHROUGH=MISTRAL_API_KEY`"
+            ),
+        ),
+        args=(),
+        aliases=("mistral-vibe", "vibe-acp"),
+        env_passthrough=("MISTRAL_API_KEY", "VIBE_HOME"),
+        model_override=True,
+        effort=EffortFamily.VIBE,
+        session_modes=(
+            ("default", "ask"),
+            ("ask", "ask"),
+            ("acceptEdits", "accept-edits"),
+            ("auto-approve", "auto-approve"),
+        ),
     ),
 }
