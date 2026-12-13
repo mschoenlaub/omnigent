@@ -177,7 +177,7 @@ class _FakeSandbox:
 
     def __init__(self, name: str) -> None:
         self.name = name
-        self.status = _FakeSandboxStatus.RUNNING
+        self._status = _FakeSandboxStatus.RUNNING
         self.fs = _FakeFs()
         self.shell_calls: list[_ShellCall] = []
         # (exit_code, stdout, stderr) handed back by successive shell calls;
@@ -237,49 +237,23 @@ class _FakeSandbox:
     async def touch(self) -> None:
         self.touches += 1
 
+    async def status(self) -> str:
+        # microsandbox >=0.8: status is an async method on the handle, not a
+        # property.
+        return self._status
+
+    def set_status(self, status: str) -> None:
+        self._status = status
+
     async def ping(self) -> None:
         # Mirror the real SDK: a ping over a drained/stopped sandbox's dead
         # transport fails rather than answering.
-        if self.status != _FakeSandboxStatus.RUNNING:
+        if self._status != _FakeSandboxStatus.RUNNING:
             raise RuntimeError("transport closed")
 
     async def kill(self) -> None:
         self.killed = True
-        self.status = _FakeSandboxStatus.STOPPED
-
-
-class _FakeHandle:
-    """Stand-in for ``SandboxHandle`` (status + connect/kill/remove)."""
-
-    def __init__(self, state: _FakeMicrosandboxState, name: str) -> None:
-        self._state = state
-        self._name = name
-
-    @property
-    def status(self) -> str:
-        return self._state.sandboxes[self._name].status
-
-    async def connect(self, timeout: float | None = None) -> _FakeSandbox:
-        return self._state.sandboxes[self._name]
-
-    async def kill(self) -> None:
-        sandbox = self._state.sandboxes[self._name]
-        if sandbox.status == _FakeSandboxStatus.STOPPED:
-            raise RuntimeError("sandbox is not running")
-        await sandbox.kill()
-
-    async def remove(self) -> None:
-        self._state.remove_attempts.append(self._name)
-        if self._state.remove_raises is not None:
-            raise self._state.remove_raises
-        if self._state.sandboxes[self._name].status in {
-            _FakeSandboxStatus.RUNNING,
-            _FakeSandboxStatus.DRAINING,
-            _FakeSandboxStatus.PAUSED,
-        }:
-            raise RuntimeError("sandbox is still running")
-        self._state.sandboxes.pop(self._name)
-        self._state.removed.append(self._name)
+        self._status = _FakeSandboxStatus.STOPPED
 
 
 @dataclass
@@ -406,10 +380,12 @@ def _install_fake_microsandbox(monkeypatch: pytest.MonkeyPatch) -> _FakeMicrosan
             return sandbox
 
         @staticmethod
-        async def get(name: str) -> _FakeHandle:
+        async def get(name: str) -> _FakeSandbox:
+            # microsandbox >=0.8: get returns the ready handle directly (no
+            # separate connect step).
             if name not in state.sandboxes:
                 raise _FakeSandboxNotFoundError(f"sandbox '{name}' not found")
-            return _FakeHandle(state, name)
+            return state.sandboxes[name]
 
         @staticmethod
         async def start(name: str, *, detached: bool = False) -> _FakeSandbox:
@@ -417,8 +393,27 @@ def _install_fake_microsandbox(monkeypatch: pytest.MonkeyPatch) -> _FakeMicrosan
                 raise state.start_raises
             state.start_calls.append(name)
             sandbox = state.sandboxes[name]
-            sandbox.status = _FakeSandboxStatus.RUNNING
+            sandbox.set_status(_FakeSandboxStatus.RUNNING)
             return sandbox
+
+        @staticmethod
+        async def remove(name: str) -> None:
+            # microsandbox >=0.8: remove is a name-keyed static, not a handle
+            # method.
+            state.remove_attempts.append(name)
+            if state.remove_raises is not None:
+                raise state.remove_raises
+            sandbox = state.sandboxes.get(name)
+            if sandbox is None:
+                raise _FakeSandboxNotFoundError(f"sandbox '{name}' not found")
+            if sandbox._status in {
+                _FakeSandboxStatus.RUNNING,
+                _FakeSandboxStatus.DRAINING,
+                _FakeSandboxStatus.PAUSED,
+            }:
+                raise RuntimeError("sandbox is still running")
+            state.sandboxes.pop(name)
+            state.removed.append(name)
 
     fake = types.ModuleType("microsandbox")
     fake.Sandbox = _Sandbox  # type: ignore[attr-defined]
@@ -780,7 +775,7 @@ def test_run_stopped_sandbox_names_resume_path(
     """A drained/stopped sandbox is not silently used - the error names resume."""
     launcher = MicrosandboxSandboxLauncher()
     sandbox_id = _provisioned(fake_microsandbox, launcher)
-    fake_microsandbox.sandboxes[sandbox_id].status = _FakeSandboxStatus.STOPPED
+    fake_microsandbox.sandboxes[sandbox_id].set_status(_FakeSandboxStatus.STOPPED)
     # A fresh launcher has no cached connection, so it must consult status.
     with pytest.raises(click.ClickException, match="stopped"):
         MicrosandboxSandboxLauncher().run(sandbox_id, "true")
@@ -796,7 +791,7 @@ def test_run_revalidates_stale_cached_connection(
     """
     launcher = MicrosandboxSandboxLauncher()
     sandbox_id = _provisioned(fake_microsandbox, launcher)  # caches the connection
-    fake_microsandbox.sandboxes[sandbox_id].status = _FakeSandboxStatus.STOPPED
+    fake_microsandbox.sandboxes[sandbox_id].set_status(_FakeSandboxStatus.STOPPED)
 
     with pytest.raises(click.ClickException, match="stopped"):
         launcher.run(sandbox_id, "true")
@@ -984,7 +979,7 @@ def test_terminate_kills_draining_sandbox_before_removal(
     launcher = MicrosandboxSandboxLauncher()
     sandbox_id = _provisioned(fake_microsandbox, launcher)
     sandbox = fake_microsandbox.sandboxes[sandbox_id]
-    sandbox.status = _FakeSandboxStatus.DRAINING
+    sandbox.set_status(_FakeSandboxStatus.DRAINING)
 
     launcher.terminate(sandbox_id)
 
@@ -1017,12 +1012,12 @@ def test_resume_restarts_stopped_sandbox(fake_microsandbox: _FakeMicrosandboxSta
     """Resume restarts a stopped/drained VM in place (writable layer intact)."""
     launcher = MicrosandboxSandboxLauncher()
     sandbox_id = _provisioned(fake_microsandbox, launcher)
-    fake_microsandbox.sandboxes[sandbox_id].status = _FakeSandboxStatus.STOPPED
+    fake_microsandbox.sandboxes[sandbox_id].set_status(_FakeSandboxStatus.STOPPED)
 
     launcher.resume(sandbox_id)
 
     assert fake_microsandbox.start_calls == [sandbox_id]
-    assert fake_microsandbox.sandboxes[sandbox_id].status == _FakeSandboxStatus.RUNNING
+    assert fake_microsandbox.sandboxes[sandbox_id]._status == _FakeSandboxStatus.RUNNING
 
 
 def test_resume_running_sandbox_is_noop(fake_microsandbox: _FakeMicrosandboxState) -> None:
@@ -1047,7 +1042,7 @@ def test_resume_deleted_during_start_raises_gone(
     """Deletion racing the restart is still classified as definitive loss."""
     launcher = MicrosandboxSandboxLauncher()
     sandbox_id = _provisioned(fake_microsandbox, launcher)
-    fake_microsandbox.sandboxes[sandbox_id].status = _FakeSandboxStatus.STOPPED
+    fake_microsandbox.sandboxes[sandbox_id].set_status(_FakeSandboxStatus.STOPPED)
     fake_microsandbox.start_raises = _FakeSandboxNotFoundError("gone during start")
 
     with pytest.raises(SandboxGoneError, match=sandbox_id):
@@ -1060,7 +1055,7 @@ def test_is_running_reports_status(fake_microsandbox: _FakeMicrosandboxState) ->
     sandbox_id = _provisioned(fake_microsandbox, launcher)
 
     assert launcher.is_running(sandbox_id) is True
-    fake_microsandbox.sandboxes[sandbox_id].status = _FakeSandboxStatus.STOPPED
+    fake_microsandbox.sandboxes[sandbox_id].set_status(_FakeSandboxStatus.STOPPED)
     assert launcher.is_running(sandbox_id) is False
     assert launcher.is_running("ms-gone") is False
 
@@ -1096,7 +1091,7 @@ def test_attach_restarts_stopped_sandbox_in_place(
     """Attach revives a drained VM instead of failing (writable layer intact)."""
     launcher = MicrosandboxSandboxLauncher()
     sandbox_id = _provisioned(fake_microsandbox, launcher)
-    fake_microsandbox.sandboxes[sandbox_id].status = _FakeSandboxStatus.STOPPED
+    fake_microsandbox.sandboxes[sandbox_id].set_status(_FakeSandboxStatus.STOPPED)
 
     launcher.attach(sandbox_id)
 

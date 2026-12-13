@@ -6932,6 +6932,11 @@ def test_build_runner_env_forwards_harness_credentials_and_endpoints() -> None:
         "GEMINI_API_KEY": "g-key",
         "AWS_BEARER_TOKEN_BEDROCK": "absk-fwd",
         "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
+        # The GitLab CLI token rides the credential set like GIT_TOKEN: glab
+        # reads it at runtime and no sandbox image bakes one in, so a
+        # GitLab automation job on the runner authenticates with it.
+        "GITLAB_TOKEN": "glpat-runner",
+        "GLAB_TOKEN": "glab-runner",
         # An unrelated secret must never ride the credential set.
         "MY_UNRELATED_SECRET": "leak-me-not",
     }
@@ -6959,6 +6964,8 @@ def test_build_runner_env_forwards_harness_credentials_and_endpoints() -> None:
         "GEMINI_API_KEY",
         "AWS_BEARER_TOKEN_BEDROCK",
         "ANTHROPIC_BEDROCK_BASE_URL",
+        "GITLAB_TOKEN",
+        "GLAB_TOKEN",
     ):
         # Pins each conventional name into the default set — dropping
         # one breaks that harness's credentials on managed sandboxes.
@@ -7148,13 +7155,26 @@ def test_host_settings_survive_daemon_and_runner_hops(
     }
     for name, value in selectors.items():
         monkeypatch.setenv(name, value)
-    for name in ("GITLAB_TOKEN", "GLAB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.setenv(name, "must-not-forward")
+    # The GitLab CLI tokens are stripped by the cli->daemon hop like every
+    # bearer token, but a host that STARTS with them (a server-managed sandbox
+    # whose env list injects them) forwards them to runners, like GIT_TOKEN.
+    for name in ("GITLAB_TOKEN", "GLAB_TOKEN"):
+        monkeypatch.setenv(name, "gitlab-secret")
     monkeypatch.delenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", raising=False)
     monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
     daemon_env = _build_host_daemon_env(server_url=server_url)
+    assert "GITLAB_TOKEN" not in daemon_env and "GLAB_TOKEN" not in daemon_env
+    host_env = {
+        **daemon_env,
+        "GITLAB_TOKEN": "gitlab-secret",
+        "GLAB_TOKEN": "glab-secret",
+        "GH_TOKEN": "must-not-forward",
+        "GITHUB_TOKEN": "must-not-forward",
+    }
     runner_env = _build_runner_env(
-        daemon_env,
+        host_env,
         server_url=server_url or "http://localhost:8000",
         runner_id="runner_abc",
         binding_token="tok",
@@ -7164,8 +7184,10 @@ def test_host_settings_survive_daemon_and_runner_hops(
     for env in (daemon_env, runner_env):
         for name, value in selectors.items():
             assert env[name] == value
-        for name in ("GITLAB_TOKEN", "GLAB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
-            assert name not in env
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        assert name not in daemon_env and name not in runner_env
+    assert runner_env["GITLAB_TOKEN"] == "gitlab-secret"
+    assert runner_env["GLAB_TOKEN"] == "glab-secret"
 
 
 @pytest.mark.parametrize("server_url", [None, "https://example.databricksapps.com"])

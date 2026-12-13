@@ -30,4 +30,7 @@ exclude-newer = "P7D"
 #   past P7D.
 # - nimble-python: the verified Agent API V2 1.2 contract release, required by
 #   nimble_research for typed run fields. Drop once it has aged past P7D.
-exclude-newer-package = { cwsandbox = "2026-06-12T00:00:00Z", google-antigravity = "2026-06-12T00:00:00Z", nimble-python = "2026-07-29T00:00:00Z" }
+# - microsandbox / microsandbox-core: 0.8.5's bundled msb binary reads the
+#   current local image/VM store schema (0.6.9 cannot), published 2026-12-11.
+#   Drop once they have aged past P7D.
+exclude-newer-package = { cwsandbox = "2026-06-12T00:00:00Z", google-antigravity = "2026-06-12T00:00:00Z", nimble-python = "2026-07-29T00:00:00Z", microsandbox = "2026-12-12T00:00:00Z", microsandbox-core = "2026-12-12T00:00:00Z" }
