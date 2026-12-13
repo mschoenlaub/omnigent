@@ -87,6 +87,20 @@ CLI-bootstrap VMs allow only the local `--server` port; public server URLs add n
 The `env` names resolve to their values from the **server's own environment** at provision time - typically the harness LLM credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, gateway base URLs) and `GIT_TOKEN` the in-VM host forwards to runners.
 Names only, so secret values never live in the config file.
 
+## Custom host image with glab (GitLab automations)
+
+The stock host image ships the GitHub CLI (`gh`) but not the GitLab CLI (`glab`), and the GitLab trigger templates expect glab (or a GitLab MCP server) on the runner that polls them. `Dockerfile` in this directory derives from the official host image and adds a pinned, SHA256-verified `glab`:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/acme/omnigent-host:glab -f deploy/microsandbox/Dockerfile \
+  --push .
+```
+
+Point the server at it with `sandbox.microsandbox.image: ghcr.io/acme/omnigent-host:glab` or `OMNIGENT_MICROSANDBOX_HOST_IMAGE`.
+
+No token is baked into the image: `glab` reads `GITLAB_TOKEN` from the environment at runtime. Add `GITLAB_TOKEN` to the `sandbox.microsandbox.env` name list (its value comes from the server's own environment) — the host→runner allowlist forwards `GITLAB_TOKEN`/`GLAB_TOKEN` by default, like `GIT_TOKEN`. The image itself bakes in `OMNIGENT_RUNNER_ENV_PASSTHROUGH=GITLAB_TOKEN` (env var names, not secrets), so the token also crosses the runner→agent-session boundary into the filtered environment where `glab` actually runs inside an automation job; with the stock host image instead, set that passthrough var on the server alongside the token. For self-hosted GitLab instances also add `GITLAB_HOST` to the name list the same way.
+
 ## CLI bootstrap
 
 ```bash

@@ -976,7 +976,14 @@ _RUNNER_ENV_ALLOWLIST_PREFIXES: tuple[str, ...] = ("LC_", "MLFLOW_", "OTEL_", "O
 # gemini family. GIT_TOKEN / GIT_USERNAME feed the sandbox host
 # image's git credential helper (deploy/docker/Dockerfile `host`
 # target) so the agent's own fetch/push against a private repository
-# authenticates, not just the launch-time clone. Unlike the rest of
+# authenticates, not just the launch-time clone. GITLAB_TOKEN /
+# GLAB_TOKEN are the same class of host-owner-provisioned credential:
+# glab reads GITLAB_TOKEN from the environment at runtime (no token is
+# baked into the sandbox images, deploy/microsandbox/Dockerfile), so a
+# host started with it — e.g. a server-managed sandbox whose `env` list
+# names it — forwards it to runners exactly like GIT_TOKEN, and a
+# GitLab automation job polling on that runner authenticates without an
+# interactive `glab auth login`. Unlike the rest of
 # the host's environment, these are credentials the host owner sets
 # PRECISELY so their runners can use them (on a laptop: exported keys;
 # on a server-managed sandbox: the deployment's injected provider
@@ -998,6 +1005,8 @@ _BASE_HARNESS_CREDENTIAL_ENV_VARS: frozenset[str] = frozenset(
         "GOOGLE_GEMINI_BASE_URL",
         "GIT_TOKEN",
         "GIT_USERNAME",
+        "GITLAB_TOKEN",
+        "GLAB_TOKEN",
     }
 )
 HARNESS_CREDENTIAL_ENV_VARS: frozenset[str] = frozenset(

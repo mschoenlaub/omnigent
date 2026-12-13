@@ -61,8 +61,12 @@ agent tools. Restart the host after changing these environment variables.
 
 If `glab` is not installed, the panel can read GitLab directly using an exported
 `GITLAB_TOKEN` with API read access. For a private instance, select its HTTPS
-host explicitly. When Omnigent launches a background host and runner, opt in to
-forwarding that credential:
+host explicitly. A host that starts with `GITLAB_TOKEN` in its environment —
+e.g. a server-managed sandbox whose `env` name list includes it — forwards
+it to its runners by default, the same as `GIT_TOKEN`, so GitLab automations
+polling on that runner authenticate without an interactive `glab auth login`.
+To also let the token reach the agent CLI's filtered environment (where `glab`
+actually runs inside a session), opt in to forwarding that credential:
 
 ```sh
 export GITLAB_HOST=git.example.com
@@ -70,8 +74,9 @@ export OMNIGENT_RUNNER_ENV_PASSTHROUGH=GITLAB_TOKEN
 ```
 
 Keep any existing passthrough names in the comma-separated list. `GLAB_HOST`
-and `GLAB_TOKEN` are also supported; name `GLAB_TOKEN` in the passthrough list
-when using it. Restart the host and reconnect the session after setting these
+and `GLAB_TOKEN` are also supported; the host→runner hop forwards `GLAB_TOKEN`
+by default too, and you name `GLAB_TOKEN` in the passthrough list when using
+it. Restart the host and reconnect the session after setting these
 variables. Agent tools still need their own explicitly granted token access.
 
 The token is used only for the selected host, including its HTTPS port;

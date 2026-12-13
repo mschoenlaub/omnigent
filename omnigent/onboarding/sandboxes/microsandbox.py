@@ -619,20 +619,22 @@ class MicrosandboxSandboxLauncher(SandboxLauncher):
         import microsandbox as msb
 
         try:
-            handle = await msb.Sandbox.get(sandbox_id)
+            # microsandbox >=0.8: Sandbox.get returns a ready handle (the old
+            # handle.connect() step is gone) and status is an async method.
+            sandbox = await msb.Sandbox.get(sandbox_id)
         except msb.SandboxNotFoundError as exc:
             raise click.ClickException(
                 f"microsandbox sandbox '{sandbox_id}' not found - it may have "
                 "been removed. Managed sessions provision a replacement on the "
                 "next message."
             ) from exc
-        if handle.status != msb.SandboxStatus.RUNNING:
+        status = await sandbox.status()
+        if status != msb.SandboxStatus.RUNNING:
             raise click.ClickException(
-                f"microsandbox sandbox '{sandbox_id}' is {handle.status} - "
+                f"microsandbox sandbox '{sandbox_id}' is {status} - "
                 "resume it first (`omnigent sandbox connect` restarts stopped "
                 "sandboxes; managed sessions wake them automatically)."
             )
-        sandbox = await handle.connect(timeout=_CONNECT_TIMEOUT_S)
         self._connections[sandbox_id] = sandbox
         return sandbox
 
@@ -747,7 +749,9 @@ class MicrosandboxSandboxLauncher(SandboxLauncher):
                     continue
                 with contextlib.suppress(Exception):
                     await handle.kill()
-                await handle.remove()
+                # microsandbox >=0.8: remove is a name-keyed static, not a
+                # handle method.
+                await msb.Sandbox.remove(sandbox_id)
                 return
 
         self._forget(sandbox_id)
@@ -820,9 +824,10 @@ class MicrosandboxSandboxLauncher(SandboxLauncher):
                     "fresh one with `omnigent sandbox create --provider "
                     "microsandbox`."
                 ) from exc
-            if handle.status == msb.SandboxStatus.RUNNING:
+            status = await handle.status()
+            if status == msb.SandboxStatus.RUNNING:
                 return
-            click.echo(f"  → restarting {handle.status} sandbox in place")
+            click.echo(f"  → restarting {status} sandbox in place")
             sandbox = await msb.Sandbox.start(sandbox_id, detached=True)
             self._connections[sandbox_id] = sandbox
 
@@ -984,7 +989,8 @@ class MicrosandboxSandboxLauncher(SandboxLauncher):
             with contextlib.suppress(Exception):
                 await handle.kill()
             try:
-                await handle.remove()
+                # microsandbox >=0.8: remove is a name-keyed static.
+                await msb.Sandbox.remove(sandbox_id)
             except msb.SandboxNotFoundError:
                 # A concurrent terminate won the race - desired end state
                 # holds either way.
@@ -1014,7 +1020,7 @@ class MicrosandboxSandboxLauncher(SandboxLauncher):
 
             try:
                 handle = await msb.Sandbox.get(sandbox_id)
-                if handle.status == msb.SandboxStatus.RUNNING:
+                if await handle.status() == msb.SandboxStatus.RUNNING:
                     return  # already running - resume is a no-op
                 sandbox = await msb.Sandbox.start(sandbox_id, detached=True)
             except msb.SandboxNotFoundError as exc:
@@ -1054,7 +1060,7 @@ class MicrosandboxSandboxLauncher(SandboxLauncher):
                 handle = await msb.Sandbox.get(sandbox_id)
             except msb.SandboxNotFoundError:
                 return False
-            return handle.status == msb.SandboxStatus.RUNNING
+            return await handle.status() == msb.SandboxStatus.RUNNING
 
         try:
             return _run(_do(), timeout=_CONNECT_TIMEOUT_S)
